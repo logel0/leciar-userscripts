@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         Leciel Arcadia: 戦闘詳細・変調内訳
 // @namespace    local.leciar-tools
-// @version      1.7.3
+// @version      1.8.5
 // @author        logel0
 // @contributor   GPT-5.6 (OpenAI Codex)
-// @description  【非公式・サイト運営者とは無関係】戦闘詳細の効果内訳を表示します。サイト更新により動作しなくなる場合があります。
+// @description  【非公式・更新終了】戦闘詳細の効果内訳・平均付与量・発動率を表示します。サイト運営者とは無関係です。
 // @homepageURL  https://github.com/logel0/leciar-userscripts
 // @supportURL   https://github.com/logel0/leciar-userscripts/issues
 // @downloadURL  https://logel0.github.io/leciar-userscripts/leciar-battle-mutation-breakdown.user.js
+// @updateURL    https://logel0.github.io/leciar-userscripts/leciar-battle-mutation-breakdown.user.js
 // @match        https://rarirupj.com/leciar/*
 // @run-at       document-idle
 // @grant        none
@@ -37,6 +38,21 @@
   ];
   const effectNames = new Set(effects.map(([name]) => name));
   const addClass = 'leciar-mutation-breakdown-added';
+  const statusKinds = new Map([
+    ...['治癒', '平穏', '祝福', '加護', '保護'].map((name) => [name, 'good']),
+    ...['猛毒', '凍結', '呪縛', '麻痺', '阻害'].map((name) => [name, 'bad']),
+    ...['攻増', '守増', '速増'].map((name) => [name, 'increase']),
+    ...['攻減', '守減', '速減'].map((name) => [name, 'decrease']),
+  ]);
+  const statusBackgroundColors = {
+    good: '#2ea05a',
+    bad: '#be373a',
+    increase: '#be8918',
+    decrease: '#7846b9',
+  };
+  const statusColorCss = [...statusKinds]
+    .map(([name, kind]) => `.status-icon-area .state[data-tooltip="${name}"] > img.status-icon { background-color: ${statusBackgroundColors[kind]} !important; }`)
+    .join('\n');
 
   // 保護・阻害で 0 になった試行、経過ターンによる状態変化は集計しない。
   // サイト側のHTMLでは、タグ境界の前後に空白がある場合とない場合が混在する。
@@ -86,22 +102,129 @@
   function rowSkillName(row) {
     const cell = row.querySelector('.skill-name-cell');
     if (!cell) return '';
-    const copy = cell.cloneNode(true);
+    // 公式のスキル詳細がある場合、ポップアップ内の取得条件・効果などを
+    // スキル名へ混ぜず、一覧に表示されている元スキル名だけを読む。
+    const source = cell.querySelector(':scope > details.battle-summary-skill > summary') ?? cell;
+    const copy = source.cloneNode(true);
+    copy.querySelector('.leciar-skill-performance')?.remove();
     copy.querySelector(`.${addClass}`)?.remove();
-    copy.querySelector('.leciar-original-skill-name')?.remove();
     return copy.textContent
       .replace(/^\s*┗\s*/, '')
-      .replace(/\s*\(\d+\)\s*$/, '')
+      .replace(/\s*\([\d,]+\)\s*$/, '')
       .trim();
   }
 
-  function appendOriginalSkillName(cell, original) {
-    if (!cell || !original || cell.querySelector('.leciar-original-skill-name')) return;
-    const name = document.createElement('span');
-    name.className = 'leciar-original-skill-name';
-    name.textContent = ` 《${original}》`;
-    name.title = '元スキル名（集計キー）';
-    cell.append(name);
+  function summarySkillCount(row) {
+    const cell = row.querySelector('.skill-name-cell');
+    const copy = (cell?.querySelector('summary') ?? cell)?.cloneNode(true);
+    copy?.querySelectorAll(`.${addClass}, .leciar-original-skill-name, .leciar-skill-performance`).forEach((node) => node.remove());
+    const text = copy?.textContent ?? '';
+    const match = text.match(/\(([\d,]+)\)\s*$/);
+    return match ? Number(match[1].replaceAll(',', '')) : null;
+  }
+
+  function usageCondition(row) {
+    for (const label of row.querySelectorAll('.battle-setup-skill-info dt')) {
+      if (label.textContent.trim() === '使用条件') return label.nextElementSibling?.textContent.trim() ?? '';
+    }
+    return '';
+  }
+
+  // ログに明示された機会だけを数える。判定不明を0%にしない。
+  function collectOpportunities() {
+    const indices = new Map();
+    for (const unit of document.querySelectorAll('.battle-start .wide-unit')) {
+      const name = unit.querySelector('.unit-name-position')?.textContent.trim();
+      const index = unit.id.match(/^index(\d+)u$/)?.[1];
+      if (name && index !== undefined) indices.set(name, indices.has(name) ? null : Number(index));
+    }
+    const starts = new Map();
+    // 仮想スクロールで画面外のTURNが外れていても、公式の保存HTMLを参照する。
+    const records = Array.isArray(window.roundSections) && window.roundSections.length
+      ? window.roundSections : [...document.querySelectorAll('.round')].map(el => ({ el }));
+    const rounds = records.map(record => {
+      if (typeof record.html === 'string' && record.html.trim()) {
+        const template = document.createElement('template');
+        template.innerHTML = record.html;
+        return { root: template.content, status: record.status };
+      }
+      return { root: record.el, status: record.status };
+    });
+    for (const [name, index] of indices) {
+      let count = 0;
+      let known = index !== null && rounds.length > 0;
+      for (const round of rounds) {
+        try {
+          const snapshot = JSON.parse(round.root?.querySelector('.round-status-snapshot')?.textContent ?? 'null');
+          const unit = round.status?.[index] ?? (Array.isArray(snapshot) ? snapshot.find((entry) => entry.i === index) : null);
+          if (!unit || !Number.isFinite(unit.h)) { known = false; break; }
+          if (unit.h > 0) count++;
+        } catch { known = false; break; }
+      }
+      if (known) starts.set(name, count);
+    }
+    const actions = new Map();
+    const actionNumbers = new Map();
+    for (const { root } of rounds) {
+      if (!root) continue;
+      for (const actor of root.querySelectorAll('span.actor')) {
+        let text = '';
+        let next = actor.nextSibling;
+        while (next?.nodeType === Node.TEXT_NODE) { text += next.textContent; next = next.nextSibling; }
+        const number = text.match(/\((\d+)行動目\)/)?.[1];
+        const match = next?.nodeType === Node.ELEMENT_NODE
+          && next.matches('section.checkactions') && next.querySelector(':scope > section.action')
+          ? next.id.match(/^index(\d+)and(\d+)$/) : null;
+        if (!number || !match) continue;
+        const id = Number(match[1]);
+        const numbers = actionNumbers.get(id) ?? new Set();
+        numbers.add(Number(number));
+        actionNumbers.set(id, numbers);
+      }
+    }
+    for (const [name, index] of indices) {
+      const numbers = actionNumbers.get(index);
+      // 通算番号に欠落があれば、可視範囲だけで率を計算しない。
+      if (numbers?.size && Math.max(...numbers) === numbers.size) actions.set(name, numbers.size);
+    }
+    return { indices, starts, actions };
+  }
+
+  function opportunityCount(condition, actor, opportunities) {
+    if (opportunities.indices.get(actor) === null) return null;
+    if (condition === '戦闘開始時') return opportunities.indices.get(actor) != null ? 1 : null;
+    if (condition === 'ターン開始時') return opportunities.starts.get(actor) ?? null;
+    if (condition === '自分行動前') return opportunities.actions.get(actor) ?? null;
+    return null;
+  }
+
+  function appendPerformance(row, actor, casts, opportunities) {
+    const cell = row.querySelector('.skill-name-cell');
+    if (!cell || cell.querySelector('.leciar-skill-performance')) return;
+    const box = document.createElement('div');
+    box.className = 'leciar-skill-performance';
+    const parts = [];
+    // サイトの集計区分に合わせ、成功した付与量（深度）を発動回数で割る。
+    for (const selector of ['.val-buff', '.val-debuff']) {
+      const valueCell = row.querySelector(selector);
+      if (!valueCell) continue;
+      const original = valueCell.textContent.trim();
+      const text = original.replaceAll(',', '');
+      const total = text && /^\d+$/.test(text) ? Number(text) : null;
+      if (total !== null) {
+        const average = casts > 0 ? (total / casts).toFixed(1) : '-';
+        valueCell.textContent = original + '(' + average + ')';
+      }
+    }
+    const condition = usageCondition(row);
+    const denominator = opportunityCount(condition, actor, opportunities);
+    if (denominator > 0 && casts !== null && casts <= denominator) {
+      parts.push(`発動率 ${(casts / denominator * 100).toFixed(1)}% (${casts}/${denominator})`);
+    } else if (!condition || !/SLv|通常時|行動毎/.test(condition)) {
+      parts.push('発動率 -');
+    }
+    box.textContent = parts.join(' ｜ ');
+    cell.append(box);
   }
 
   function renderCounts(counts) {
@@ -147,7 +270,7 @@
       .leciar-mutation-badge.increase { color: #ffbf84; background: rgba(205,105,25,.22); }
       .leciar-mutation-badge.decrease { color: #d3b2ff; background: rgba(120,70,185,.24); }
       .leciar-mutation-badge.stat { color: #f3f3f3; background: rgba(255,255,255,.12); }
-      .leciar-original-skill-name { color: rgba(255,255,255,.62); font-size: .9em; }
+      .leciar-skill-performance { margin-top: 3px; font-size: .78em; color: #c8dbea; white-space: normal; }
       .leciar-mutation-impact-panel { margin-top: 12px; }
       .leciar-mutation-impact-panel .battle-summary-table { white-space: nowrap; }
       .leciar-mutation-impact-panel .battle-summary-table th:not(:last-child),
@@ -156,6 +279,13 @@
       .leciar-mutation-impact-note { margin: 7px 0 0; color: rgba(255,255,255,.7); font-size: .85em; }
       .leciar-impact-positive { color: #a9edc1; }
       .leciar-impact-negative { color: #ffaaa8; }
+      .leciar-status-legend { margin: 6px 0 10px; font-size: .78em; color: rgba(255,255,255,.82); }
+      .leciar-status-legend span { display: inline-block; margin-right: 8px; padding: 1px 6px; border-radius: 4px; }
+      .leciar-status-legend .good { background: rgba(46, 160, 90, .72); }
+      .leciar-status-legend .bad { background: rgba(190, 55, 58, .72); }
+      .leciar-status-legend .increase { background: rgba(190, 137, 24, .75); }
+      .leciar-status-legend .decrease { background: rgba(120, 70, 185, .78); }
+      ${statusColorCss}
     `;
     document.head.append(style);
   }
@@ -164,6 +294,7 @@
     const byActor = new Map();
     const byActorAndSkill = new Map();
     const originalByActorAndDisplay = new Map();
+    const castsByActorAndSkill = new Map();
 
     function registerSkillName(actor, info) {
       if (!actor || !info.display || !info.key) return;
@@ -177,6 +308,7 @@
       if (!event || !name || !skill) return;
       const actorCounts = byActor.get(name) ?? emptyCounts();
       const skillKey = `${name}\u0000${skill}`;
+      castsByActorAndSkill.set(skillKey, (castsByActorAndSkill.get(skillKey) ?? 0) + 1);
       const skillCounts = byActorAndSkill.get(skillKey) ?? emptyCounts();
 
       for (const result of event.querySelectorAll('.result')) {
@@ -227,11 +359,20 @@
       registerSkillName(chainActor, info);
       recordEffects(chainAction, chainActor, info.key);
     }
-    return { byActor, byActorAndSkill, originalByActorAndDisplay };
+    return { byActor, byActorAndSkill, originalByActorAndDisplay, castsByActorAndSkill };
   }
 
   function emptyImpact() {
-    return { peaceContinuous: 0, freezeContinuous: 0, healingReceived: 0, poisonDamage: 0 };
+    return {
+      peaceContinuous: 0,
+      freezeContinuous: 0,
+      healingReceived: 0,
+      poisonDamage: 0,
+      protectionBlocks: 0,
+      obstructionBlocks: 0,
+      protectionEffects: new Map(),
+      obstructionEffects: new Map(),
+    };
   }
 
   function addImpact(target, field, amount) {
@@ -265,8 +406,42 @@
     return byUnit;
   }
 
+  // 「保護/阻害で無効化」の直後に出る 0 付与行を1回の防止として数える。
+  // 付与量ではなく、実際に防いだ試行回数と効果名を対象ごとに記録する。
+  function collectPreventedEffects(byUnit) {
+    const blockedPattern = /^(保護|阻害)\s*により次の効果が無効化された/;
+    const zeroGrantPattern = /^(.+?)\s*に\s*(.+?)\s*を\s*0\s*付与[！!]?$/;
+
+    for (const result of document.querySelectorAll('.result')) {
+      const blocker = result.textContent.replace(/\s+/g, ' ').trim().match(blockedPattern)?.[1];
+      if (!blocker) continue;
+      const next = result.nextElementSibling;
+      if (!next?.classList.contains('result')) continue;
+      const grant = next.textContent.replace(/\s+/g, ' ').trim().match(zeroGrantPattern);
+      if (!grant) continue;
+
+      const unit = grant[1].trim();
+      const effect = grant[2].trim();
+      if (!unit || !effect) continue;
+      const impact = byUnit.get(unit) ?? emptyImpact();
+      const countField = blocker === '保護' ? 'protectionBlocks' : 'obstructionBlocks';
+      const effectsField = blocker === '保護' ? 'protectionEffects' : 'obstructionEffects';
+      impact[countField] += 1;
+      impact[effectsField].set(effect, (impact[effectsField].get(effect) ?? 0) + 1);
+      byUnit.set(unit, impact);
+    }
+    return byUnit;
+  }
+
   function addImpactValues(target, source) {
-    for (const field of Object.keys(target)) target[field] += source[field] ?? 0;
+    for (const field of ['peaceContinuous', 'freezeContinuous', 'healingReceived', 'poisonDamage', 'protectionBlocks', 'obstructionBlocks']) {
+      target[field] += source[field] ?? 0;
+    }
+    for (const field of ['protectionEffects', 'obstructionEffects']) {
+      for (const [effect, count] of source[field] ?? []) {
+        target[field].set(effect, (target[field].get(effect) ?? 0) + count);
+      }
+    }
   }
 
   function battleTurns() {
@@ -285,6 +460,19 @@
     return cell;
   }
 
+  function blockedCell(count, effects, className) {
+    const cell = document.createElement('td');
+    cell.className = className;
+    cell.textContent = `${count.toLocaleString('ja-JP')}回`;
+    if (effects.size) {
+      cell.title = [...effects.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'ja'))
+        .map(([effect, value]) => `${effect} ${value}回`)
+        .join(' / ');
+    }
+    return cell;
+  }
+
   function impactRow(name, impact, turns, className = '') {
     const row = document.createElement('tr');
     if (className) row.className = className;
@@ -296,6 +484,8 @@
       impactCell(impact.freezeContinuous, 'leciar-impact-negative', turns, '−'),
       impactCell(impact.healingReceived, 'leciar-impact-positive', turns, '+'),
       impactCell(impact.poisonDamage, 'leciar-impact-negative', turns, '−'),
+      blockedCell(impact.protectionBlocks, impact.protectionEffects, 'leciar-impact-positive'),
+      blockedCell(impact.obstructionBlocks, impact.obstructionEffects, 'leciar-impact-negative'),
     );
     return row;
   }
@@ -319,18 +509,18 @@
     panel.className = 'battle-summary-table-wrap leciar-mutation-impact-panel';
     const note = document.createElement('p');
     note.className = 'leciar-mutation-impact-note';
-    note.textContent = '付与元スキルには紐付けず、平穏・凍結・治癒・猛毒が実際に発生させた効果を受け手ごとに合算しています。';
+    note.textContent = '実効果は受け手ごとに合算。保護・阻害は「無効化」の直後に0付与された効果を1回として数え、セルにマウスを重ねると内訳を表示します。';
     const table = document.createElement('table');
     table.className = 'battle-summary-table';
     const head = document.createElement('thead');
     const group = document.createElement('tr');
     group.className = 'group-row';
     const groupLabel = document.createElement('th');
-    groupLabel.colSpan = 5;
-    groupLabel.textContent = '変調による実効果';
+    groupLabel.colSpan = 7;
+    groupLabel.textContent = '変調・保護・阻害による実効果';
     group.append(groupLabel);
     const header = document.createElement('tr');
-    for (const text of ['対象', '平穏：連続値', '凍結：連続値', '治癒：被回復', '猛毒：被ダメ']) {
+    for (const text of ['対象', '平穏：連続値', '凍結：連続値', '治癒：被回復', '猛毒：被ダメ', '保護：防止', '阻害：防止']) {
       const cell = document.createElement('th');
       cell.textContent = text;
       header.append(cell);
@@ -348,11 +538,56 @@
     summaryWrap.insertAdjacentElement('afterend', panel);
   }
 
+  function colorStatusState(state) {
+    if (!state?.matches('.status-icon-area .state[data-tooltip]')) return;
+    const name = state.dataset.tooltip?.trim() ?? '';
+    const kind = statusKinds.get(name);
+    if (!kind) return;
+    const icon = state.querySelector('img.status-icon');
+    if (!icon) return;
+    // サイト側の差し替えでstyleが消えた場合も、画像要素へ直接設定し直す。
+    if (!icon.style.backgroundColor || icon.dataset.leciarStatusKind !== kind) {
+      icon.style.backgroundColor = statusBackgroundColors[kind];
+      icon.dataset.leciarStatusKind = kind;
+    }
+    const label = { good: '良性', bad: '悪性', increase: '能力増加', decrease: '能力減少' }[kind];
+    state.title = `${label}：${name}`;
+  }
+
+  function applyStatusIconColors(root = document) {
+    const states = new Set();
+    if (root instanceof Element) {
+      if (root.matches('.status-icon-area .state[data-tooltip]')) states.add(root);
+      const parentState = root.closest('.status-icon-area .state[data-tooltip]');
+      if (parentState) states.add(parentState);
+    }
+    for (const state of root.querySelectorAll?.('.status-icon-area .state[data-tooltip]') ?? []) states.add(state);
+    for (const state of states) colorStatusState(state);
+  }
+
+  function appendStatusLegend() {
+    if (document.querySelector('.leciar-status-legend')) return;
+    const legend = document.createElement('div');
+    legend.className = 'leciar-status-legend';
+    for (const [kind, label] of [['good', '良性'], ['bad', '悪性'], ['increase', '能力増加'], ['decrease', '能力減少']]) {
+      const item = document.createElement('span');
+      item.className = kind;
+      item.textContent = label;
+      legend.append(item);
+    }
+    const mobileNavigation = document.querySelector('.btl-mobile-tabbar');
+    if (mobileNavigation) mobileNavigation.before(legend);
+    else document.body.append(legend);
+  }
+
   function apply() {
     if (!document.querySelector('.battle-result')) return;
     installStyle();
-    const { byActor, byActorAndSkill, originalByActorAndDisplay } = collect();
-    appendImpactPanel(collectMutationImpacts());
+    applyStatusIconColors();
+    appendStatusLegend();
+    const { byActor, byActorAndSkill, originalByActorAndDisplay, castsByActorAndSkill } = collect();
+    const opportunities = collectOpportunities();
+    appendImpactPanel(collectPreventedEffects(collectMutationImpacts()));
 
     for (const row of document.querySelectorAll('tr.ally-row, tr.enemy-row')) {
       appendBreakdown(row.querySelector('.summary-name-cell'), byActor.get(rowActorName(row)) ?? emptyCounts());
@@ -369,7 +604,8 @@
       // 同じ変更名を複数の元スキルに付けた場合は、誤った合算を避けて表示しない。
       const original = originals?.size === 1 ? [...originals][0] : display;
       const cell = row.querySelector('.skill-name-cell');
-      if (originals?.size === 1 && original !== display) appendOriginalSkillName(cell, original);
+      const casts = summarySkillCount(row) ?? castsByActorAndSkill.get(`${currentActor}\u0000${original}`) ?? null;
+      appendPerformance(row, currentActor, casts, opportunities);
       appendBreakdown(cell, byActorAndSkill.get(`${currentActor}\u0000${original}`) ?? emptyCounts());
     }
   }
