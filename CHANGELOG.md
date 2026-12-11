@@ -2,7 +2,11 @@
 
 このファイルには、利用者へ影響する変更を記録します。
 
-## Unreleased
+## 2026-12-11 Beta配布終了
+
+- 最終正式版はmainへ移行。Betaブランチから配布スクリプトを削除し、正式版への移行案内を掲載。
+
+## 過去の開発履歴
 
 - `leciar-sp-mutation-timeline.user.js` v0.2.0-beta.7: TURN境界で重複する公式パラメータ索引を一意化し、同じ行動番号・スキルが行動欄へ二重表示される問題を修正。
 - `leciar-sp-mutation-timeline.user.js` v0.2.0-beta.6: 行動番号を各 `actor` 直後の「(n行動目)」から取得し、`section.turn` の外側に出力される追加行動も行動欄へ表示。
