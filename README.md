@@ -2,7 +2,7 @@
 
 2026-12-11をもってBeta版の配布とプロジェクトの更新・サポートを終了しました。
 
-最終正式版は[GitHub Pages](https://logel0.github.io/leciar-userscripts/)で引き続き配布しています。
+最終正式版は本家「Leciel Arcadia」のサービス終了まで[GitHub Pages](https://logel0.github.io/leciar-userscripts/)で配布し、本家のサービス終了に合わせて配布も終了します。
 
 - 戦闘詳細・変調内訳: 1.8.5
 - SP・変調推移: 0.2.0
